@@ -1,45 +1,74 @@
-"""Deliver the bundled guard-dog artwork to the expected output.
+"""Guard dog image delivery entry.
 
-The source asset sits beside this script as ``entry.jpg``. Its bytes
-are checked for the JPEG start/end markers before being copied
-verbatim to ``/output/entry.png`` (the filename the entry expects).
+Copies the bundled entry.jpg byte for byte to /output/entry.png.
+The image bytes are never decoded, resized, or re-encoded: the
+delivery step only validates the source and writes it unchanged.
 """
+
+from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-JPEG_SOI = b"\xff\xd8"
-JPEG_EOI = b"\xff\xd9"
-MIN_JPEG_BYTES = 4
-MAX_ENTRY_BYTES = 1_048_576
+SOURCE_NAME = "entry.jpg"
+OUTPUT_PATH = Path("/output/entry.png")
+MAX_BYTES = 1024 * 1024  # Delivery limit: strictly under 1 MiB.
+CHUNK_BYTES = 64 * 1024
 
 
-def load_artwork() -> bytes:
-    """Return the raw artwork bytes, rejecting missing/truncated files."""
-    asset = Path(__file__).resolve().with_name("entry.jpg")
+def source_path() -> Path:
+    """Return the entry.jpg sitting beside this script."""
+    return Path(__file__).resolve().parent / SOURCE_NAME
+
+
+def validate_source(path: Path) -> int:
+    """Check the named source exists, is non-empty, and fits the limit."""
+    if path.name != SOURCE_NAME or not path.is_file():
+        raise FileNotFoundError(f"source image not found: {path}")
+    size = path.stat().st_size
+    if size <= 0 or size >= MAX_BYTES:
+        raise ValueError(f"source must be 1..{MAX_BYTES - 1} bytes, got {size}")
+    return size
+
+
+def copy_unchanged(source: Path, destination: Path) -> int:
+    """Stream the source bytes to the destination, counting them."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    written = 0
+    with source.open("rb") as reader, destination.open("wb") as writer:
+        while True:
+            chunk = reader.read(CHUNK_BYTES)
+            if not chunk:
+                break
+            writer.write(chunk)
+            written += len(chunk)
+            if written >= MAX_BYTES:
+                raise ValueError(f"image grew past the {MAX_BYTES}-byte limit")
+    return written
+
+
+def deliver(source: Path, destination: Path) -> int:
+    """Validate, copy, and confirm the delivered byte count."""
+    expected = validate_source(source)
+    written = copy_unchanged(source, destination)
+    if written != expected:
+        destination.unlink(missing_ok=True)
+        raise OSError(f"delivered {written} bytes but source has {expected}")
+    if not destination.is_file() or destination.stat().st_size != written:
+        raise OSError(f"output image was not written correctly: {destination}")
+    return written
+
+
+def main() -> int:
+    """Deliver the image and print how many bytes were written."""
     try:
-        data = asset.read_bytes()
-    except OSError as exc:
-        raise SystemExit(f"cannot read artwork {asset}: {exc}") from exc
-    if len(data) < MIN_JPEG_BYTES or not data.startswith(JPEG_SOI) or not data.endswith(JPEG_EOI):
-        raise SystemExit(f"{asset} is not a complete JPEG ({len(data)} bytes)")
-    if len(data) > MAX_ENTRY_BYTES:
-        raise SystemExit(f"{asset} exceeds the 1 MiB entry limit ({len(data)} bytes)")
-    return data
-
-
-def deliver(data: bytes) -> Path:
-    """Write the artwork to the entry output path and verify the size."""
-    target = Path("/output/entry.png")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
-    if target.stat().st_size != len(data):
-        raise SystemExit(f"short write to {target}: expected {len(data)} bytes")
-    return target
+        delivered = deliver(source_path(), OUTPUT_PATH)
+    except (OSError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print(f"Delivered {delivered} bytes to {OUTPUT_PATH}")
+    return 0
 
 
 if __name__ == "__main__":
-    blob = load_artwork()
-    deliver(blob)
-    print(f"worst guard dog on duty: {len(blob)} bytes delivered")
-    sys.exit(0)
+    raise SystemExit(main())
